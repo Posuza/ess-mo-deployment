@@ -15,5 +15,5 @@
   "MoReportWorkerPollSeconds": 5,
   "MoReportRetentionMinutes": 60,
   "MoReportSweepMinutes": 5,
-  "InstallRoot": "C:\\ESS\\Ess_MO"
+  "InstallRoot": "D:\\ESS\\Ess_MO"
 }
