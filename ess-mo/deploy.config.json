@@ -3,7 +3,7 @@
   "FrontendRepo": "https://github.com/Posuza/ESS_MO_Fronend.git",
   "FrontendBranch": "main",
   "EssPublicKey": "ZjO4FYk9acszpjuo",
-  "EssSdkOrigin": "http://183.90.173.206:9091",
+  "EssSdkOrigin": "https://ess-faceregister.esscentor.com",
   "BackendRepo": "https://github.com/Posuza/ESS_MO_Backend.git",
   "BackendBranch": "main",
   "FrontendPort": 3009,
