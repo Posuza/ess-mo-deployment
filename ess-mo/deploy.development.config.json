@@ -1,0 +1,19 @@
+{
+  "Environment": "development",
+  "FrontendRepo": "https://github.com/Posuza/ESS_MO_Fronend.git",
+  "FrontendBranch": "development",
+  "EssPublicKey": null,
+  "EssSdkOrigin": null,
+  "BackendRepo": "https://github.com/Posuza/ESS_MO_Backend.git",
+  "BackendBranch": "development",
+  "FrontendPort": 13009,
+  "BackendPort": 18009,
+  "CaddyPort": 19089,
+  "CaddyAdminPort": 12019,
+  "ApiPrefix": "/api/v1",
+  "MediaStoragePath": "D:\\ESS\\storage\\Ess_MO_dev-images",
+  "MoReportWorkerPollSeconds": 5,
+  "MoReportRetentionMinutes": 60,
+  "MoReportSweepMinutes": 5,
+  "InstallRoot": "D:\\ESS\\Ess_MO_dev"
+}
