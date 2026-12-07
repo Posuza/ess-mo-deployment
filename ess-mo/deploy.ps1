@@ -1533,15 +1533,34 @@ try{
 # ===========================================================
 function Invoke-FrontendRollbackToCommit {
     param($Config,[string]$Commit)
-    $dir=Join-Path $Config.InstallRoot "frontend\repo";$svc=Get-DeployServiceName $Config "frontend"
+    $appDir=Join-Path $Config.InstallRoot "frontend"
+    $dir=Join-Path $appDir "repo"
+    $svc=Get-DeployServiceName $Config "frontend"
+    $logs=Join-Path $Config.InstallRoot "logs\frontend"
+    New-Item $logs -ItemType Directory -Force | Out-Null
+    $log=Join-Path $logs ("rollback_{0}.log" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
     try{
         if(-not(Ensure-GitCommitAvailable $dir $Commit)){throw "Commit unavailable: $Commit"}
-        Stop-ServiceIfRunning $svc;git -C $dir reset --hard $Commit|Out-Null
-        Push-Location $dir;try{npm install --legacy-peer-deps|Out-Null;Set-FrontendBuildEnvironment -Config $Config;npm run build|Out-Null}finally{Pop-Location}
+        Stop-ServiceIfRunning $svc
+        git -C $dir reset --hard $Commit 2>&1 | Add-FileLog -Path $log
+        if($LASTEXITCODE -ne 0){throw "Frontend Git rollback failed."}
+        Push-Location $dir
+        try{
+            npm install --legacy-peer-deps 2>&1 | Add-FileLog -Path $log
+            if($LASTEXITCODE -ne 0){throw "Frontend rollback dependency installation failed."}
+            $serve=Join-Path $dir "node_modules\serve\build\main.js"
+            if(-not(Test-Path $serve)){
+                npm install --no-save serve --legacy-peer-deps 2>&1 | Add-FileLog -Path $log
+                if($LASTEXITCODE -ne 0 -or -not(Test-Path $serve)){throw "Frontend rollback static server installation failed."}
+            }
+            Set-FrontendBuildEnvironment -Config $Config
+            npm run build 2>&1 | Add-FileLog -Path $log
+            if($LASTEXITCODE -ne 0 -or -not(Test-Path (Join-Path $dir "dist\index.html"))){throw "Frontend rollback build failed."}
+        }finally{Pop-Location}
         Start-Service $svc -ErrorAction Stop
-        $ok=Test-Endpoint -Url "http://127.0.0.1:$($Config.FrontendPort)" -Name "Frontend rollback"
-        if($ok){Save-FrontendDeploymentFingerprint -Config $Config -Fingerprint (Get-FrontendDeploymentFingerprint -Config $Config)}
-        return $ok
+        if(-not(Test-Endpoint -Url "http://127.0.0.1:$($Config.FrontendPort)" -Name "Frontend rollback")){throw "Frontend rollback health check failed."}
+        Save-FrontendDeploymentFingerprint -Config $Config -Fingerprint (Get-FrontendDeploymentFingerprint -Config $Config)
+        return $true
     }catch{Write-Err "Frontend rollback failed: $_";return $false}
 }
 
@@ -1672,7 +1691,8 @@ function Show-RollbackMenu {
     foreach($k in @("caddy","backend","report-worker","frontend")){
         $commit="$($target.components.$k.current)".Trim()
         if([string]::IsNullOrWhiteSpace($commit)){continue}
-        if(Invoke-SelectedRollback $Config $secrets $k $commit){$restored += $k}else{$ok=$false;break}
+        $restored += $k
+        if(-not(Invoke-SelectedRollback $Config $secrets $k $commit)){$ok=$false;break}
     }
     if($ok -and -not(Verify-Health $Config)){$ok=$false}
 
