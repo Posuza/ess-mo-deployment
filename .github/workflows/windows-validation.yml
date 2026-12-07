@@ -56,7 +56,7 @@ jobs:
   runtime:
     needs: profiles
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: powershell
@@ -139,6 +139,45 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Update failed' }
           $state = Get-Content 'D:\ESS\Ess_MO_dev\deployment-state.json' -Raw | ConvertFrom-Json
           if ($state.deploymentVersions[0].versionName -ne 'v1') { throw 'Unchanged update advanced version' }
+      - name: Verify changed updates through V4 and manual rollback
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'D:\ESS\Ess_MO_dev'
+          $statePath = Join-Path $root 'deployment-state.json'
+          $configPath = 'deploy.development.config.json'
+          $config = Get-Content $configPath -Raw | ConvertFrom-Json
+          $local = Join-Path $env:RUNNER_TEMP 'frontend-update-source'
+          git clone --branch development $config.FrontendRepo $local
+          if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
+          git -C $local config user.email 'ci@example.invalid'
+          git -C $local config user.name 'CI'
+          $config.FrontendRepo = $local
+          $config | ConvertTo-Json -Depth 10 | Set-Content $configPath -Encoding UTF8
+          $checkout = Join-Path $root 'frontend\repo'
+          git -C $checkout remote set-url origin $local
+          if ($LASTEXITCODE -ne 0) { throw 'Local origin setup failed' }
+          function Assert-Version($expected) {
+            $state = Get-Content $statePath -Raw | ConvertFrom-Json
+            if ($state.deploymentVersions[0].versionName -ne $expected) { throw "Expected $expected but found $($state.deploymentVersions[0].versionName)" }
+            if ((Invoke-WebRequest 'http://127.0.0.1:19089/api/v1/health' -UseBasicParsing -TimeoutSec 15).StatusCode -ne 200) { throw 'Proxy unhealthy' }
+          }
+          foreach ($n in 2..4) {
+            git -C $local commit --allow-empty -m "CI version $n"
+            if ($LASTEXITCODE -ne 0) { throw 'Fixture commit failed' }
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -Force
+            if ($LASTEXITCODE -ne 0) { throw "Update V$n failed" }
+            Assert-Version "v$n"
+          }
+          # Invoke the actual menu rollback implementation with explicit confirmation.
+          @('9','Y','','Q') | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Rollback process failed' }
+          Assert-Version 'v3'
+          git -C $local commit --allow-empty -m 'CI version 5'
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture commit failed' }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -Force
+          if ($LASTEXITCODE -ne 0) { throw 'Update V5 failed' }
+          Assert-Version 'v5'
+          Write-Host 'Changed updates, manual rollback and monotonic version progression passed'
       - name: Cleanup disposable services
         if: always()
         run: |
