@@ -1,0 +1,54 @@
+name: Windows deployment profile validation
+on:
+  push:
+    branches: [deployment-profile-validation]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  profiles:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: powershell
+        working-directory: ess-mo
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse both installers
+        run: |
+          foreach ($file in @('deploy.ps1','deployment.ps1')) {
+            $tokens = $null; $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $file),[ref]$tokens,[ref]$errors)
+            if ($errors.Count) { $errors | Out-String | Write-Host; throw "Syntax failure: $file" }
+          }
+      - name: Validate plans without changing files or services
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $before = @(Get-FileHash deploy*.config.json | Select-Object -ExpandProperty Hash)
+          foreach ($file in @('deploy.ps1','deployment.ps1')) {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $file -DryRun
+            if ($LASTEXITCODE -ne 0) { throw "Plan failed: $file" }
+          }
+          $after = @(Get-FileHash deploy*.config.json | Select-Object -ExpandProperty Hash)
+          if (Compare-Object $before $after) { throw 'Dry run changed configuration' }
+          if (Get-Service -Name 'ess-mo*' -ErrorAction SilentlyContinue) { throw 'Dry run registered services' }
+      - name: Reject development port and storage conflicts
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = 'deploy.development.config.json'
+          $original = Get-Content $path -Raw
+          $p = Get-Content deploy.config.json -Raw | ConvertFrom-Json
+          try {
+            foreach ($field in @('FrontendPort','MediaStoragePath')) {
+              $c = $original | ConvertFrom-Json
+              $c.$field = $p.$field
+              $c | ConvertTo-Json -Depth 10 | Set-Content $path -Encoding UTF8
+              $ErrorActionPreference = 'Continue'
+              $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -DryRun 2>&1
+              $code = $LASTEXITCODE
+              $ErrorActionPreference = 'Stop'
+              $output | Out-String | Write-Host
+              if ($code -eq 0 -or ($output | Out-String) -notmatch 'Development ports must be distinct|Development storage overlaps production') { throw "Expected isolation rejection: $field" }
+            }
+          } finally { Set-Content $path $original -Encoding UTF8 }
+          exit 0
