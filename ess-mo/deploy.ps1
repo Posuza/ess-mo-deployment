@@ -34,6 +34,7 @@
 param(
     [switch]$DryRun,
     [switch]$Force,
+    [ValidateSet('production','development')][string]$Environment = 'production',
     [ValidateSet("frontend", "backend", "report-worker", "caddy")]
     [string[]]$Components = @()
 )
@@ -46,15 +47,19 @@ $effectivePolicy = Get-ExecutionPolicy -ErrorAction SilentlyContinue
 if ($effectivePolicy -in @('Restricted', 'AllSigned')) {
     Write-Host "    [!] Re-launching with -ExecutionPolicy Bypass ..." -ForegroundColor Yellow
     $self = $MyInvocation.MyCommand.Path
-    $bypassArgs = @("-ExecutionPolicy", "Bypass", "-File", $self) + $args
+    $bypassArgs = @("-ExecutionPolicy", "Bypass", "-File", $self, "-Environment", $Environment)
+    if ($Force) { $bypassArgs += '-Force' }
+    if ($DryRun) { $bypassArgs += '-DryRun' }
+    if ($Components.Count) { throw 'Run PowerShell with -ExecutionPolicy Bypass for selective deployment' }
     & powershell.exe $bypassArgs
     exit $LASTEXITCODE
 }
 
 # ---------- PATHS ----------
 $ScriptRoot = $PSScriptRoot
-$ConfigPath = Join-Path $ScriptRoot "deploy.config.json"
-$SecretsPath = Join-Path $ScriptRoot "deploy.secrets.json"
+$ProfileSuffix = if ($Environment -eq 'development') { '.development' } else { '' }
+$ConfigPath = Join-Path $ScriptRoot "deploy$ProfileSuffix.config.json"
+$SecretsPath = Join-Path $ScriptRoot "deploy$ProfileSuffix.secrets.json"
 
 # ---------- DEFAULT CONFIG ----------
 $DefaultConfig = [ordered]@{
@@ -218,6 +223,37 @@ function Initialize-Logger {
 # ===========================================================
 # CONFIG
 # ===========================================================
+function Assert-ProfileIsolation {
+    param($Config)
+    if ($Environment -eq 'production') { return }
+    $prodPath = Join-Path $ScriptRoot 'deploy.config.json'
+    if (!(Test-Path $prodPath)) { throw 'Production configuration required for isolation check' }
+    $prod = Get-Content $prodPath -Raw | ConvertFrom-Json
+    $ports = @($Config.FrontendPort,$Config.BackendPort,$Config.CaddyPort,$Config.CaddyAdminPort)
+    $prodPorts = @($prod.FrontendPort,$prod.BackendPort,$prod.CaddyPort,$prod.CaddyAdminPort)
+    if ($Config.PSObject.Properties['SdkPort']) { $ports += $Config.SdkPort; $prodPorts += $prod.SdkPort }
+    if (@($ports | Where-Object { $_ -in $prodPorts }).Count -or @($ports | Select-Object -Unique).Count -ne $ports.Count) { throw 'Development ports must be distinct from production' }
+    if ((Split-Path $Config.InstallRoot -Leaf) -ne (Get-InstallFolderName -Config $Config)) { throw 'Development installation folder is invalid' }
+    foreach ($leftPath in @($Config.InstallRoot,$Config.MediaStoragePath)) {
+        foreach ($rightPath in @($prod.InstallRoot,$prod.MediaStoragePath)) {
+            $left = [IO.Path]::GetFullPath($leftPath).TrimEnd('\')
+            $right = [IO.Path]::GetFullPath($rightPath).TrimEnd('\')
+            if ($left -eq $right -or $left.StartsWith($right+'\',[StringComparison]::OrdinalIgnoreCase) -or $right.StartsWith($left+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Development storage overlaps production' }
+        }
+    }
+    if ($Config.FrontendBranch -ne 'development' -or $Config.BackendBranch -ne 'development') { throw 'Development must use development application branches' }
+}
+function Assert-DevelopmentSecrets {
+    if ($Environment -ne 'development') { return }
+    $prodPath = Join-Path $ScriptRoot 'deploy.secrets.json'
+    if (!(Test-Path $SecretsPath)) { throw "Create and configure $SecretsPath with a dedicated development database and SMTP account first." }
+    $dev = Get-Content $SecretsPath -Raw | ConvertFrom-Json
+    if (!$dev.db -or !$dev.db.name -or !$dev.db.user -or !$dev.db.password -or $dev.db.user -eq 'root' -or $dev.db.name -notmatch '(dev|test|uat)') { throw 'Use a dedicated non-root development database account and database name' }
+    if (Test-Path $prodPath) {
+        $prod = Get-Content $prodPath -Raw | ConvertFrom-Json
+        if ($dev.db.name -eq $prod.db.name -or $dev.db.user -eq $prod.db.user -or ($dev.smtp.user -and $dev.smtp.user -eq $prod.smtp.user)) { throw 'Development must not reuse production database or SMTP accounts' }
+    }
+}
 function Get-DeployConfig {
     if (Test-Path $ConfigPath) {
         $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
@@ -228,6 +264,8 @@ function Get-DeployConfig {
             }
         }
         $cfg.Environment = Get-DeployEnvironment -Config $cfg
+        if ($cfg.Environment -ne $Environment) { throw 'Installer and configuration environment mismatch' }
+        Assert-ProfileIsolation -Config $cfg
         if ($cfg.Environment -notin @("production", "development")) {
             throw "Invalid Environment '$($cfg.Environment)'. Use production or development."
         }
@@ -256,6 +294,7 @@ function Get-DeployConfig {
         return $cfg
     }
 
+    if ($Environment -eq 'development') { throw "Missing development configuration: $ConfigPath" }
     $cfg = [PSCustomObject]$DefaultConfig
     if (-not $script:dryRun) { $cfg | ConvertTo-Json -Depth 5 | Set-Content $ConfigPath -Encoding UTF8 }
     return $cfg
@@ -269,6 +308,13 @@ function Save-DeployConfig {
 
 function Select-InstallDrive {
     param($Config)
+    if ($Environment -eq 'development') {
+        $existing = @(Get-Service -Name "$(Get-ServicePrefix -Config $Config)-*" -ErrorAction SilentlyContinue)
+        if ($existing.Count -gt 0) {
+            if (!(Test-Path $Config.InstallRoot)) { throw 'Existing development services found but configured root is missing' }
+            return $Config.InstallRoot
+        }
+    }
     $avail = @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match '^[A-Z]$' -and (Test-Path "$($_.Name):\") } |
         ForEach-Object { $_.Name.ToUpper() } | Sort-Object)
@@ -332,7 +378,7 @@ function Test-AppInstallRoot {
 # ===========================================================
 function Protect-SecretsFile {
     $gitignore = Join-Path $ScriptRoot ".gitignore"
-    $entry = "deploy.secrets.json"
+    $entry = "deploy$ProfileSuffix.secrets.json"
     if (-not (Test-Path $gitignore)) { Set-Content $gitignore $entry }
     elseif (-not (Select-String -Path $gitignore -Pattern '^deploy\.secrets\.json$' -Quiet)) { Add-Content $gitignore $entry }
 }
@@ -345,6 +391,7 @@ function New-DefaultSecrets {
 }
 
 function Get-SecretsOrInitialize {
+    Assert-DevelopmentSecrets
     Protect-SecretsFile
     $s = $null
     if (Test-Path $SecretsPath) {
@@ -2073,7 +2120,14 @@ try {
         }
 
         if($choice -notmatch '^[Qq]$'){Read-Host "`nPress Enter to continue"|Out-Null}
-        $Config=Get-DeployConfig
+        if ($DryRun) {
+        $plan = Get-DeployConfig
+        Write-Host "Environment: $($plan.Environment) | Root: $($plan.InstallRoot)"
+        Write-Host "Ports: $($plan.FrontendPort), $($plan.BackendPort), $($plan.CaddyPort), $($plan.CaddyAdminPort)"
+        Write-Host 'Plan only: no installation or service changes'
+        return
+    }
+    $Config=Get-DeployConfig
     } while($choice -notmatch '^[Qq]$')
 }
 catch {
