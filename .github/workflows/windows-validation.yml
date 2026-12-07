@@ -56,7 +56,7 @@ jobs:
   runtime:
     needs: profiles
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 75
     defaults:
       run:
         shell: powershell
@@ -178,11 +178,81 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Update V5 failed' }
           Assert-Version 'v5'
           Write-Host 'Changed updates, manual rollback and monotonic version progression passed'
+      - name: Verify production and development coexist with credential rotation
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = (Get-ChildItem (Join-Path $env:RUNNER_TEMP 'mysql-ci') -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'bin\mysql.exe') } | Select-Object -First 1).FullName
+          $client = Join-Path $bin 'bin\mysql.exe'
+          $sql = "CREATE DATABASE ess_mo_prod CHARACTER SET utf8mb4; CREATE USER 'ci_prod'@'127.0.0.1' IDENTIFIED BY 'ci-only-prod-password'; GRANT ALL ON ess_mo_prod.* TO 'ci_prod'@'127.0.0.1';"
+          & $client --protocol=TCP -h 127.0.0.1 -P 13306 -u root -e $sql
+          if ($LASTEXITCODE -ne 0) { throw 'Production fixture database setup failed' }
+          $p = Get-Content deploy.config.json -Raw | ConvertFrom-Json
+          $p.InstallRoot = 'D:\ESS\Ess_MO'
+          $p.MediaStoragePath = Join-Path $p.InstallRoot 'ci-images'
+          $p.EssPublicKey = 'ci-only-unregistered-key'; $p.EssSdkOrigin = 'http://localhost:9091'
+          $p | ConvertTo-Json -Depth 10 | Set-Content deploy.config.json -Encoding UTF8
+          $prod = Get-Content deploy.development.secrets.json -Raw | ConvertFrom-Json
+          $db = @{host='127.0.0.1';port=13306;name='ess_mo_prod';user='ci_prod';password='ci-only-prod-password'}
+          $prod | Add-Member -NotePropertyName db -NotePropertyValue $db -Force
+          $prod.smtp.user = 'prod@example.invalid'; $prod.smtp.from = 'prod@example.invalid'; $prod.smtp.pass = 'ci-only-prod-smtp'
+          $prod | ConvertTo-Json -Depth 10 | Set-Content deploy.secrets.json -Encoding UTF8
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -Force
+          if ($LASTEXITCODE -ne 0) { throw 'Production-profile installation failed' }
+          $prodState = Join-Path $p.InstallRoot 'deployment-state.json'
+          $before = (Get-FileHash $prodState).Hash
+          $beforePid = (Get-NetTCPConnection -LocalPort $p.FrontendPort -State Listen | Select-Object -First 1).OwningProcess
+          $d = Get-Content deploy.development.config.json -Raw | ConvertFrom-Json
+          $dev = Get-Content deploy.development.secrets.json -Raw | ConvertFrom-Json
+          & $client --protocol=TCP -h 127.0.0.1 -P 13306 -u root -e "ALTER USER 'ci_dev'@'127.0.0.1' IDENTIFIED BY 'ci-only-rotated-password';"
+          if ($LASTEXITCODE -ne 0) { throw 'Credential rotation failed' }
+          $dev | Add-Member -NotePropertyName db -NotePropertyValue @{host='127.0.0.1';port=13306;name='ess_mo_dev';user='ci_dev';password='ci-only-rotated-password'} -Force
+          $dev | ConvertTo-Json -Depth 10 | Set-Content deploy.development.secrets.json -Encoding UTF8
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -Force
+          if ($LASTEXITCODE -ne 0) { throw 'Development credential update failed' }
+          $envFile = Join-Path 'D:\ESS\Ess_MO_dev' 'backend\repo\.env'
+          if ((Get-Content $envFile -Raw) -notmatch 'DB_PASSWORD="?ci-only-rotated-password"?') { throw 'Rotated credential not deployed to backend' }
+          & $client --protocol=TCP -h 127.0.0.1 -P 13306 -u ci_dev --password=ci-only-rotated-password -D ess_mo_dev -e 'SELECT 1'
+          if ($LASTEXITCODE -ne 0) { throw 'Rotated database login failed' }
+          if ((Get-FileHash $prodState).Hash -ne $before) { throw 'Development update modified production release state' }
+          if ((Get-NetTCPConnection -LocalPort $p.FrontendPort -State Listen | Select-Object -First 1).OwningProcess -ne $beforePid) { throw 'Production frontend was restarted' }
+          foreach ($profile in @($p,$d)) {
+            foreach ($url in @("http://127.0.0.1:$($profile.FrontendPort)/","http://127.0.0.1:$($profile.CaddyPort)/api/v1/health")) {
+              if ((Invoke-WebRequest $url -UseBasicParsing -TimeoutSec 15).StatusCode -ne 200) { throw "Health failed: $url" }
+            }
+          }
+      - name: Verify service stop and restart recovery for both environments
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($prefix in @('ess-mo','ess-mo-dev')) {
+            foreach ($component in @('frontend','backend','report-worker','caddy')) {
+              $name = "$prefix-$component"
+              $svc = Get-CimInstance Win32_Service -Filter "Name='$name'"
+              if ($svc.StartMode -ne 'Auto') { throw "Service not configured for automatic startup: $name" }
+              Stop-Service $name -Force
+              (Get-Service $name).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))
+            }
+            foreach ($component in @('frontend','backend','report-worker','caddy')) {
+              Start-Service "$prefix-$component"
+            }
+          }
+          foreach ($file in @('deploy.config.json','deploy.development.config.json')) {
+            $c = Get-Content $file -Raw | ConvertFrom-Json
+            foreach ($url in @("http://127.0.0.1:$($c.FrontendPort)/","http://127.0.0.1:$($c.CaddyPort)/api/v1/health")) {
+              $ready = $false
+              for ($i=0;$i -lt 30;$i++) {
+                try { if ((Invoke-WebRequest $url -UseBasicParsing -TimeoutSec 5).StatusCode -eq 200) { $ready=$true; break } } catch {}
+                Start-Sleep -Seconds 2
+              }
+              if (!$ready) { throw "Service restart health failed: $url" }
+            }
+          }
       - name: Cleanup disposable services
         if: always()
         run: |
           foreach ($component in @('frontend','backend','report-worker','caddy')) {
             $name = 'ess-mo-dev-' + $component
+            $prodName = 'ess-mo-' + $component
+            if (Get-Service $prodName -ErrorAction SilentlyContinue) { Stop-Service $prodName -Force -ErrorAction SilentlyContinue; & sc.exe delete $prodName }
             if (Get-Service $name -ErrorAction SilentlyContinue) {
               Stop-Service $name -Force -ErrorAction SilentlyContinue
               & sc.exe delete $name
