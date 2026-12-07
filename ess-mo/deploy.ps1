@@ -1998,6 +1998,12 @@ function Stop-AllServices {
 # ===========================================================
 try {
     $Config=Get-DeployConfig
+    if ($DryRun) {
+        Write-Host "Environment: $($Config.Environment) | Root: $($Config.InstallRoot)"
+        Write-Host "Ports: $($Config.FrontendPort), $($Config.BackendPort), $($Config.CaddyPort), $($Config.CaddyAdminPort)"
+        Write-Host 'Plan only: no installation or service changes'
+        exit 0
+    }
     $installRoot=Select-InstallDrive -Config $Config
     if(-not $installRoot){throw "A valid install drive is required."}
     Initialize-InstallRoot $Config
@@ -2120,14 +2126,7 @@ try {
         }
 
         if($choice -notmatch '^[Qq]$'){Read-Host "`nPress Enter to continue"|Out-Null}
-        if ($DryRun) {
-        $plan = Get-DeployConfig
-        Write-Host "Environment: $($plan.Environment) | Root: $($plan.InstallRoot)"
-        Write-Host "Ports: $($plan.FrontendPort), $($plan.BackendPort), $($plan.CaddyPort), $($plan.CaddyAdminPort)"
-        Write-Host 'Plan only: no installation or service changes'
-        return
-    }
-    $Config=Get-DeployConfig
+        $Config=Get-DeployConfig
     } while($choice -notmatch '^[Qq]$')
 }
 catch {
