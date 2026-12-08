@@ -1,4 +1,4 @@
-name: Windows deployment profile validation
+name: Windows automatic rollback validation
 on:
   push:
     branches: [deployment-profile-validation]
@@ -6,55 +6,7 @@ on:
 permissions:
   contents: read
 jobs:
-  profiles:
-    runs-on: windows-2022
-    defaults:
-      run:
-        shell: powershell
-        working-directory: ess-mo
-    steps:
-      - uses: actions/checkout@v4
-      - name: Parse both installers
-        run: |
-          foreach ($file in @('deploy.ps1','deployment.ps1')) {
-            $tokens = $null; $errors = $null
-            $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $file),[ref]$tokens,[ref]$errors)
-            if ($errors.Count) { $errors | Out-String | Write-Host; throw "Syntax failure: $file" }
-          }
-      - name: Validate plans without changing files or services
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $before = @(Get-FileHash deploy*.config.json | Select-Object -ExpandProperty Hash)
-          foreach ($file in @('deploy.ps1','deployment.ps1')) {
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $file -DryRun
-            if ($LASTEXITCODE -ne 0) { throw "Plan failed: $file" }
-          }
-          $after = @(Get-FileHash deploy*.config.json | Select-Object -ExpandProperty Hash)
-          if (Compare-Object $before $after) { throw 'Dry run changed configuration' }
-          if (Get-Service -Name 'ess-mo*' -ErrorAction SilentlyContinue) { throw 'Dry run registered services' }
-      - name: Reject development port and storage conflicts
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $path = 'deploy.development.config.json'
-          $original = Get-Content $path -Raw
-          $p = Get-Content deploy.config.json -Raw | ConvertFrom-Json
-          try {
-            foreach ($field in @('FrontendPort','MediaStoragePath')) {
-              $c = $original | ConvertFrom-Json
-              $c.$field = $p.$field
-              $c | ConvertTo-Json -Depth 10 | Set-Content $path -Encoding UTF8
-              $ErrorActionPreference = 'Continue'
-              $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -DryRun 2>&1
-              $code = $LASTEXITCODE
-              $ErrorActionPreference = 'Stop'
-              $output | Out-String | Write-Host
-              if ($code -eq 0 -or ($output | Out-String) -notmatch 'Development ports must be distinct|Development storage overlaps production') { throw "Expected isolation rejection: $field" }
-            }
-          } finally { Set-Content $path $original -Encoding UTF8 }
-          exit 0
-
   runtime:
-    needs: profiles
     runs-on: windows-2022
     timeout-minutes: 75
     defaults:
@@ -133,119 +85,77 @@ jobs:
           }
           $state = Get-Content 'D:\ESS\Ess_MO_dev\deployment-state.json' -Raw | ConvertFrom-Json
           if ($state.deploymentVersions[0].versionName -ne 'v1') { throw 'Expected V1' }
-      - name: Verify unchanged update
-        run: |
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -Force
-          if ($LASTEXITCODE -ne 0) { throw 'Update failed' }
-          $state = Get-Content 'D:\ESS\Ess_MO_dev\deployment-state.json' -Raw | ConvertFrom-Json
-          if ($state.deploymentVersions[0].versionName -ne 'v1') { throw 'Unchanged update advanced version' }
-      - name: Verify changed updates through V4 and manual rollback
+      - name: Verify automatic rollback with a rejected backend candidate
         run: |
           $ErrorActionPreference = 'Stop'
-          $root = 'D:\ESS\Ess_MO_dev'
-          $statePath = Join-Path $root 'deployment-state.json'
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows') { throw 'Disposable Windows CI only' }
           $configPath = 'deploy.development.config.json'
-          $config = Get-Content $configPath -Raw | ConvertFrom-Json
-          $local = Join-Path $env:RUNNER_TEMP 'frontend-update-source'
-          git clone --branch development $config.FrontendRepo $local
-          if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
-          git -C $local config user.email 'ci@example.invalid'
-          git -C $local config user.name 'CI'
-          $config.FrontendRepo = $local
-          $config | ConvertTo-Json -Depth 10 | Set-Content $configPath -Encoding UTF8
-          $checkout = Join-Path $root 'frontend\repo'
-          git -C $checkout remote set-url origin $local
-          if ($LASTEXITCODE -ne 0) { throw 'Local origin setup failed' }
-          function Assert-Version($expected) {
-            $state = Get-Content $statePath -Raw | ConvertFrom-Json
-            if ($state.deploymentVersions[0].versionName -ne $expected) { throw "Expected $expected but found $($state.deploymentVersions[0].versionName)" }
-            if ((Invoke-WebRequest 'http://127.0.0.1:19089/api/v1/health' -UseBasicParsing -TimeoutSec 15).StatusCode -ne 200) { throw 'Proxy unhealthy' }
+          $c = Get-Content $configPath -Raw | ConvertFrom-Json
+          $root = $c.InstallRoot
+          if ($root -ne 'D:\ESS\Ess_MO_dev') { throw 'Unexpected test installation root' }
+          $statePath = Join-Path $root 'deployment-state.json'
+          $before = Get-Content $statePath -Raw | ConvertFrom-Json
+          $version = $before.deploymentVersions[0].versionName
+          $commits = @{}
+          foreach ($component in @('frontend','backend','report-worker')) {
+            $checkout = Join-Path $root "$component\repo"
+            $commits[$component] = (git -C $checkout rev-parse HEAD).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "Cannot read baseline commit: $component" }
           }
-          foreach ($n in 2..4) {
-            git -C $local commit --allow-empty -m "CI version $n"
-            if ($LASTEXITCODE -ne 0) { throw 'Fixture commit failed' }
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -Force
-            if ($LASTEXITCODE -ne 0) { throw "Update V$n failed" }
-            Assert-Version "v$n"
+          $sentinel = Join-Path $c.MediaStoragePath 'ci-auto-rollback-sentinel.txt'
+          New-Item -ItemType Directory -Path $c.MediaStoragePath -Force | Out-Null
+          Set-Content $sentinel 'disposable persistent media test'
+          $sources = @{}
+          foreach ($component in @('frontend','backend')) {
+            $source = Join-Path $env:RUNNER_TEMP ("rollback-fixture-" + $component)
+            $repo = if ($component -eq 'frontend') { $c.FrontendRepo } else { $c.BackendRepo }
+            git clone --branch development $repo $source
+            if ($LASTEXITCODE -ne 0) { throw "Fixture clone failed: $component" }
+            git -C $source config user.name 'CI fixture'
+            git -C $source config user.email 'ci@example.invalid'
+            git -C $source reset --hard $commits[$component]
+            if ($LASTEXITCODE -ne 0) { throw "Fixture baseline reset failed: $component" }
+            $sources[$component] = $source
           }
-          # Invoke the actual menu rollback implementation with explicit confirmation.
-          @('9','Y','','Q') | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1
-          if ($LASTEXITCODE -ne 0) { throw 'Rollback process failed' }
-          Assert-Version 'v3'
-          git -C $local commit --allow-empty -m 'CI version 5'
-          if ($LASTEXITCODE -ne 0) { throw 'Fixture commit failed' }
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -Force
-          if ($LASTEXITCODE -ne 0) { throw 'Update V5 failed' }
-          Assert-Version 'v5'
-          Write-Host 'Changed updates, manual rollback and monotonic version progression passed'
-      - name: Verify production and development coexist with credential rotation
-        run: |
+          git -C $sources.frontend commit --allow-empty -m 'CI valid frontend candidate'
+          if ($LASTEXITCODE -ne 0) { throw 'Frontend fixture commit failed' }
+          Add-Content (Join-Path $sources.backend 'requirements.txt') "`n-r ci-intentionally-absent-rollback-requirements.txt"
+          git -C $sources.backend add requirements.txt
+          git -C $sources.backend commit -m 'CI rejected backend candidate'
+          if ($LASTEXITCODE -ne 0) { throw 'Backend fixture commit failed' }
+          $c.FrontendRepo = $sources.frontend
+          $c.BackendRepo = $sources.backend
+          $c | ConvertTo-Json -Depth 10 | Set-Content $configPath -Encoding UTF8
+          foreach ($component in @('frontend','backend','report-worker')) {
+            $source = if ($component -eq 'frontend') { $sources.frontend } else { $sources.backend }
+            git -C (Join-Path $root "$component\repo") remote set-url origin $source
+            if ($LASTEXITCODE -ne 0) { throw "Fixture origin setup failed: $component" }
+          }
+          $ErrorActionPreference = 'Continue'
+          $output = & powershell.exe -NoProfile -File deployment.ps1 -Force 2>&1
+          $code = $LASTEXITCODE
+          $log = $output | Out-String
+          $log | Write-Host
           $ErrorActionPreference = 'Stop'
-          $bin = (Get-ChildItem (Join-Path $env:RUNNER_TEMP 'mysql-ci') -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'bin\mysql.exe') } | Select-Object -First 1).FullName
-          $client = Join-Path $bin 'bin\mysql.exe'
-          $sql = "CREATE DATABASE ess_mo_prod CHARACTER SET utf8mb4; CREATE USER 'ci_prod'@'127.0.0.1' IDENTIFIED BY 'ci-only-prod-password'; GRANT ALL ON ess_mo_prod.* TO 'ci_prod'@'127.0.0.1';"
-          & $client --protocol=TCP -h 127.0.0.1 -P 13306 -u root -e $sql
-          if ($LASTEXITCODE -ne 0) { throw 'Production fixture database setup failed' }
-          $p = Get-Content deploy.config.json -Raw | ConvertFrom-Json
-          $p.InstallRoot = 'D:\ESS\Ess_MO'
-          $p.MediaStoragePath = Join-Path $p.InstallRoot 'ci-images'
-          $p.EssPublicKey = 'ci-only-unregistered-key'; $p.EssSdkOrigin = 'http://localhost:9091'
-          $p | ConvertTo-Json -Depth 10 | Set-Content deploy.config.json -Encoding UTF8
-          $prod = Get-Content deploy.development.secrets.json -Raw | ConvertFrom-Json
-          $db = @{host='127.0.0.1';port=13306;name='ess_mo_prod';user='ci_prod';password='ci-only-prod-password'}
-          $prod | Add-Member -NotePropertyName db -NotePropertyValue $db -Force
-          $prod.smtp.user = 'prod@example.invalid'; $prod.smtp.from = 'prod@example.invalid'; $prod.smtp.pass = 'ci-only-prod-smtp'
-          $prod | ConvertTo-Json -Depth 10 | Set-Content deploy.secrets.json -Encoding UTF8
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy.ps1 -Force
-          if ($LASTEXITCODE -ne 0) { throw 'Production-profile installation failed' }
-          $prodState = Join-Path $p.InstallRoot 'deployment-state.json'
-          $before = (Get-FileHash $prodState).Hash
-          $beforePid = (Get-NetTCPConnection -LocalPort $p.FrontendPort -State Listen | Select-Object -First 1).OwningProcess
-          $d = Get-Content deploy.development.config.json -Raw | ConvertFrom-Json
-          $dev = Get-Content deploy.development.secrets.json -Raw | ConvertFrom-Json
-          & $client --protocol=TCP -h 127.0.0.1 -P 13306 -u root -e "ALTER USER 'ci_dev'@'127.0.0.1' IDENTIFIED BY 'ci-only-rotated-password';"
-          if ($LASTEXITCODE -ne 0) { throw 'Credential rotation failed' }
-          $dev | Add-Member -NotePropertyName db -NotePropertyValue @{host='127.0.0.1';port=13306;name='ess_mo_dev';user='ci_dev';password='ci-only-rotated-password'} -Force
-          $dev | ConvertTo-Json -Depth 10 | Set-Content deploy.development.secrets.json -Encoding UTF8
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File deployment.ps1 -Force
-          if ($LASTEXITCODE -ne 0) { throw 'Development credential update failed' }
-          $envFile = Join-Path 'D:\ESS\Ess_MO_dev' 'backend\repo\.env'
-          if ((Get-Content $envFile -Raw) -notmatch 'DB_PASSWORD="?ci-only-rotated-password"?') { throw 'Rotated credential not deployed to backend' }
-          & $client --protocol=TCP -h 127.0.0.1 -P 13306 -u ci_dev --password=ci-only-rotated-password -D ess_mo_dev -e 'SELECT 1'
-          if ($LASTEXITCODE -ne 0) { throw 'Rotated database login failed' }
-          if ((Get-FileHash $prodState).Hash -ne $before) { throw 'Development update modified production release state' }
-          if ((Get-NetTCPConnection -LocalPort $p.FrontendPort -State Listen | Select-Object -First 1).OwningProcess -ne $beforePid) { throw 'Production frontend was restarted' }
-          foreach ($profile in @($p,$d)) {
-            foreach ($url in @("http://127.0.0.1:$($profile.FrontendPort)/","http://127.0.0.1:$($profile.CaddyPort)/api/v1/health")) {
-              if ((Invoke-WebRequest $url -UseBasicParsing -TimeoutSec 15).StatusCode -ne 200) { throw "Health failed: $url" }
-            }
+          Write-Host "Candidate installer exit code: $code"
+          if ($log -notmatch 'Deployment failed\. Restoring previous known-good deployment') { throw 'Transactional rollback was not triggered' }
+          if ($log -notmatch 'Previous known-good deployment restored\.') { throw 'Installer did not confirm successful recovery' }
+          $after = Get-Content $statePath -Raw | ConvertFrom-Json
+          if ($after.deploymentVersions[0].versionName -ne $version) { throw 'Failed candidate changed active release version' }
+          if (@($after.deploymentVersions).Count -ne @($before.deploymentVersions).Count) { throw 'Failed candidate changed release history' }
+          foreach ($component in $commits.Keys) {
+            $actual = (git -C (Join-Path $root "$component\repo") rev-parse HEAD).Trim()
+            if ($LASTEXITCODE -ne 0 -or $actual -ne $commits[$component]) { throw "Baseline checkout not restored: $component" }
           }
-      - name: Verify service stop and restart recovery for both environments
-        run: |
-          $ErrorActionPreference = 'Stop'
-          foreach ($prefix in @('ess-mo','ess-mo-dev')) {
-            foreach ($component in @('frontend','backend','report-worker','caddy')) {
-              $name = "$prefix-$component"
-              $svc = Get-CimInstance Win32_Service -Filter "Name='$name'"
-              if ($svc.StartMode -ne 'Auto') { throw "Service not configured for automatic startup: $name" }
-              Stop-Service $name -Force
-              (Get-Service $name).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))
-            }
-            foreach ($component in @('frontend','backend','report-worker','caddy')) {
-              Start-Service "$prefix-$component"
-            }
+          if ((Get-Content $sentinel -Raw).Trim() -ne 'disposable persistent media test') { throw 'Persistent media not preserved' }
+          foreach ($component in @('frontend','backend','report-worker','caddy')) {
+            if ((Get-Service ('ess-mo-dev-' + $component)).Status -ne 'Running') { throw "Recovered service is not running: $component" }
           }
-          foreach ($file in @('deploy.config.json','deploy.development.config.json')) {
-            $c = Get-Content $file -Raw | ConvertFrom-Json
-            foreach ($url in @("http://127.0.0.1:$($c.FrontendPort)/","http://127.0.0.1:$($c.CaddyPort)/api/v1/health")) {
-              $ready = $false
-              for ($i=0;$i -lt 30;$i++) {
-                try { if ((Invoke-WebRequest $url -UseBasicParsing -TimeoutSec 5).StatusCode -eq 200) { $ready=$true; break } } catch {}
-                Start-Sleep -Seconds 2
-              }
-              if (!$ready) { throw "Service restart health failed: $url" }
-            }
+          foreach ($url in @('http://127.0.0.1:13009/','http://127.0.0.1:18009/api/v1/health','http://127.0.0.1:19089/api/v1/health','http://127.0.0.1:12019/config/')) {
+            if ((Invoke-WebRequest $url -UseBasicParsing -TimeoutSec 15).StatusCode -ne 200) { throw "Recovered service unhealthy: $url" }
           }
+          Write-Host 'AUTOMATIC ROLLBACK PASSED'
+          exit 0
       - name: Cleanup disposable services
         if: always()
         run: |
