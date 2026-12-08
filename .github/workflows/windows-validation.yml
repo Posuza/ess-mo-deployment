@@ -1,7 +1,5 @@
 name: Windows automatic rollback validation
 on:
-  push:
-    branches: [deployment-profile-validation]
   workflow_dispatch:
 permissions:
   contents: read
